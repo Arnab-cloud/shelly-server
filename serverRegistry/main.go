@@ -1,7 +1,6 @@
 package serverRegistry
 
 import (
-	"fmt"
 	"log"
 	"net/http"
 	"sync"
@@ -10,8 +9,8 @@ import (
 )
 
 type HostSession struct {
-	Conn        *websocket.Conn
-	SessionBusy chan bool // true when active, false when idle again
+	hostConn   *websocket.Conn
+	clientConn *websocket.Conn
 }
 
 // ServerRegistry tracks all connected host daemons safely across threads
@@ -48,29 +47,35 @@ func (sr *ServerRegistry) HandleHostRegistration(w http.ResponseWriter, r *http.
 	}
 
 	hostSession := &HostSession{
-		Conn:        conn,
-		SessionBusy: make(chan bool),
+		hostConn: conn,
 	}
 
 	// Register the host in our thread-safe map
 	// If an old connection with the same ID existed, close it out
 	sr.Mu.Lock()
 	if oldSession, exists := sr.Hosts[hostID]; exists {
-		_ = oldSession.Conn.Close()
+		_ = oldSession.hostConn.Close()
 	}
 	sr.Hosts[hostID] = hostSession
 	sr.Mu.Unlock()
 
 	log.Printf("[ONLINE] Host '%s' registered successfully from %s", hostID, r.RemoteAddr)
 
-	defer sr.ClearConn(hostID, hostSession.Conn)
+	defer sr.ClearConn(hostID, conn)
 
-	for busy := range hostSession.SessionBusy {
-		if !busy {
-			return
+	for {
+		msgType, msg, err := conn.ReadMessage()
+		if err != nil {
+			log.Printf("[ERROR] reading from host: %s\n", err)
+			break
+		}
+
+		if hostSession.clientConn != nil {
+			if err := hostSession.clientConn.WriteMessage(msgType, msg); err != nil {
+				log.Printf("[ERROR] reading from host: %s\n", err)
+			}
 		}
 	}
-
 }
 
 // handleClientConnection intercepts administrative users looking to control a host
@@ -86,10 +91,16 @@ func (sr *ServerRegistry) HandleClientConnection(w http.ResponseWriter, r *http.
 		log.Printf("[ERROR] Failed to upgrade client connection: %v", err)
 		return
 	}
-	defer clientConn.Close()
+	hostSession.clientConn = clientConn
+	hostConn := hostSession.hostConn
+	defer func() {
+		stopSignal := []byte(`{"action":"STOP_SESSION","payload":""}`)
+		_ = hostConn.WriteMessage(websocket.TextMessage, stopSignal)
+		clientConn.Close()
+		hostSession.clientConn = nil
+	}()
 
-	hostSession.SessionBusy <- true
-	hostConn := hostSession.Conn
+	// hostSession.SessionBusy <- true
 	log.Printf("[BRIDGE] Establishing session bridge for Host: %s", targetHost)
 
 	// Send signaling command to tell the Windows Daemon to spin up PowerShell
@@ -99,56 +110,23 @@ func (sr *ServerRegistry) HandleClientConnection(w http.ResponseWriter, r *http.
 		return
 	}
 
-	// Use a channel to synchronize the lifecycle of our data pipes
-	pipeErrorChan := make(chan error, 2)
-
-	// Pipe 1: Host Daemon stdout -> Client terminal display
-	go func() {
-		for {
-			msgType, data, err := hostConn.ReadMessage()
-			if err != nil {
-				pipeErrorChan <- err
-				hostSession.SessionBusy <- false
-				return
-			}
-			// Forward shell output up to the client interface
-			err = clientConn.WriteMessage(msgType, data)
-			if err != nil {
-				pipeErrorChan <- err
-				return
-			}
+	for {
+		msgType, data, err := clientConn.ReadMessage()
+		if err != nil {
+			log.Printf("[ERROR] Error reading msg from client: %s\n", err)
+			return
 		}
-	}()
-
-	// Pipe 1: Client inputs -> Host Daemon stdin
-	go func() {
-		for {
-			msgType, data, err := clientConn.ReadMessage()
-			if err != nil {
-				pipeErrorChan <- fmt.Errorf("Read from client: %s", err)
-				return
-			}
-			// Forward input payload down to the host daemon
-			err = hostConn.WriteMessage(msgType, data)
-			if err != nil {
-				pipeErrorChan <- fmt.Errorf("Write to host: %s", err)
-				hostSession.SessionBusy <- false
-				return
-			}
+		// Forward input payload down to the host daemon
+		err = hostConn.WriteMessage(msgType, data)
+		if err != nil {
+			log.Printf("[ERROR] Error writing msg to host: %s\n", err)
+			return
 		}
-	}()
+	}
 
-	// Block here until either the client or the host encounters an error/disconnects
-	faultErr := <-pipeErrorChan
-	log.Printf("[BRIDGE TORN DOWN] Session terminated cleanly. Context: %v", faultErr)
-
-	// Send clean stop request to the daemon to ensure process termination
-	stopSignal := []byte(`{"action":"STOP_SESSION","payload":""}`)
-	_ = hostConn.WriteMessage(websocket.TextMessage, stopSignal)
 }
 
 func (sr *ServerRegistry) authorize(w http.ResponseWriter, r *http.Request) (*HostSession, string, bool) {
-
 	// Simple query parameters for verification for now: /connect-client?token=abc&target=xyz
 	clientToken := r.URL.Query().Get("token")
 	targetHost := r.URL.Query().Get("target")
